@@ -1,1 +1,1 @@
-stellar-sdk==17.0.1
+stellar-sdk==17.0.2
