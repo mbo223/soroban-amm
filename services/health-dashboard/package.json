@@ -14,7 +14,7 @@
     "test": "node --test src/dashboard.test.js"
   },
   "devDependencies": {
-    "@types/node": "^22.20.7",
+    "@types/node": "^22.20.8",
     "serve": "^14.2.8",
     "typescript": "^7.0.2"
   }
