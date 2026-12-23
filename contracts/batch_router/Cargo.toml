@@ -17,3 +17,4 @@ amm = { path = "../amm", features = ["testutils"] }
 token = { path = "../token", features = ["testutils"] }
 factory = { path = "../factory", features = ["testutils"] }
 concentrated_liquidity = { path = "../concentrated_liquidity", features = ["testutils"] }
+proptest = "1"

@@ -1059,6 +1059,14 @@ impl Governance {
             Self::bump_key_ttl(&env, &holder_voted_key);
         }
 
+        // Always record the voter itself as having voted, even when it holds
+        // zero own LP balance and is absent from `lock_accounts` (e.g. a
+        // delegatee voting purely with delegated power). Without this,
+        // `get_vote_info` reports `DidNotVote` and the `AlreadyVoted` guard
+        // above can be bypassed by a second `vote` call.
+        env.storage().persistent().set(&voted_key, &record);
+        Self::bump_key_ttl(&env, &voted_key);
+
         match choice {
             Vote::For => {
                 proposal.votes_for += voting_power;
@@ -6277,5 +6285,165 @@ mod prop_tests {
         assert!(gov
             .try_propose(&holder, &ProposalKind::CreatePolVesting(valid_vesting))
             .is_ok());
+    }
+
+    // ── Issue #1648: zero-balance delegatee vote recording ────────────────
+
+    #[test]
+    fn test_zero_lp_delegatee_vote_records_vote_info() {
+        let s = setup_prop_env();
+        let gov = GovernanceClient::new(&s.env, &s.gov_addr);
+        let lp = token::LpTokenClient::new(&s.env, &s.lp_addr);
+
+        let delegator = Address::generate(&s.env);
+        let delegatee = Address::generate(&s.env);
+        lp.mint(&delegator, &1_000);
+        // delegatee holds 0 LP tokens of their own.
+
+        s.env.ledger().with_mut(|l| {
+            l.sequence_number = 10;
+            l.timestamp = 10_000;
+        });
+
+        let pid = gov.propose(&delegator, &ProposalKind::UpdateFee(50));
+        gov.delegate(&delegator, &delegatee);
+
+        assert_eq!(
+            gov.get_vote_info(&pid, &delegatee),
+            VoteRecord::DidNotVote
+        );
+
+        gov.vote(&delegatee, &pid, &Vote::For);
+
+        assert_eq!(gov.get_vote_info(&pid, &delegatee), VoteRecord::VotedFor);
+        assert_eq!(gov.get_vote_info(&pid, &delegator), VoteRecord::VotedFor);
+        assert_eq!(gov.get_proposal(&pid).votes_for, 1_000);
+    }
+
+    #[test]
+    fn test_zero_lp_delegatee_vote_records_against_and_abstain() {
+        let s = setup_prop_env();
+        let gov = GovernanceClient::new(&s.env, &s.gov_addr);
+        let lp = token::LpTokenClient::new(&s.env, &s.lp_addr);
+
+        let delegator = Address::generate(&s.env);
+        let delegatee = Address::generate(&s.env);
+        lp.mint(&delegator, &1_000);
+
+        s.env.ledger().with_mut(|l| {
+            l.sequence_number = 10;
+            l.timestamp = 10_000;
+        });
+
+        let pid_against = gov.propose(&delegator, &ProposalKind::UpdateFee(50));
+        gov.delegate(&delegator, &delegatee);
+        gov.vote(&delegatee, &pid_against, &Vote::Against);
+        assert_eq!(
+            gov.get_vote_info(&pid_against, &delegatee),
+            VoteRecord::VotedAgainst
+        );
+
+        let pid_abstain = gov.propose(&delegator, &ProposalKind::UpdateFee(60));
+        gov.vote(&delegatee, &pid_abstain, &Vote::Abstain);
+        assert_eq!(
+            gov.get_vote_info(&pid_abstain, &delegatee),
+            VoteRecord::VotedAbstain
+        );
+    }
+
+    #[test]
+    fn test_zero_lp_delegatee_cannot_vote_twice() {
+        let s = setup_prop_env();
+        let gov = GovernanceClient::new(&s.env, &s.gov_addr);
+        let lp = token::LpTokenClient::new(&s.env, &s.lp_addr);
+
+        let delegator = Address::generate(&s.env);
+        let delegatee = Address::generate(&s.env);
+        lp.mint(&delegator, &1_000);
+
+        s.env.ledger().with_mut(|l| {
+            l.sequence_number = 10;
+            l.timestamp = 10_000;
+        });
+
+        let pid = gov.propose(&delegator, &ProposalKind::UpdateFee(50));
+        gov.delegate(&delegator, &delegatee);
+        gov.vote(&delegatee, &pid, &Vote::For);
+
+        // Second vote with no new delegators must be rejected.
+        assert_eq!(
+            gov.try_vote(&delegatee, &pid, &Vote::Against),
+            Err(Ok(GovernanceError::AlreadyVoted))
+        );
+        let p = gov.get_proposal(&pid);
+        assert_eq!(p.votes_for, 1_000);
+        assert_eq!(p.votes_against, 0);
+    }
+
+    #[test]
+    fn test_zero_lp_delegatee_cannot_vote_twice_after_new_delegator() {
+        let s = setup_prop_env();
+        let gov = GovernanceClient::new(&s.env, &s.gov_addr);
+        let lp = token::LpTokenClient::new(&s.env, &s.lp_addr);
+
+        let delegator1 = Address::generate(&s.env);
+        let delegator2 = Address::generate(&s.env);
+        let delegatee = Address::generate(&s.env);
+        lp.mint(&delegator1, &1_000);
+        lp.mint(&delegator2, &500);
+
+        s.env.ledger().with_mut(|l| {
+            l.sequence_number = 10;
+            l.timestamp = 10_000;
+        });
+
+        let pid = gov.propose(&delegator1, &ProposalKind::UpdateFee(50));
+        gov.delegate(&delegator1, &delegatee);
+        gov.vote(&delegatee, &pid, &Vote::For);
+
+        // A new delegator delegates mid-proposal.
+        gov.delegate(&delegator2, &delegatee);
+
+        // The delegatee must still be blocked from voting again.
+        assert_eq!(
+            gov.try_vote(&delegatee, &pid, &Vote::Against),
+            Err(Ok(GovernanceError::AlreadyVoted))
+        );
+
+        let p = gov.get_proposal(&pid);
+        assert_eq!(p.votes_for, 1_000);
+        assert_eq!(p.votes_against, 0);
+
+        // The new delegator's tokens must not have been locked.
+        assert_eq!(lp.balance(&delegator2), 500);
+        assert_eq!(lp.balance(&delegatee), 0);
+    }
+
+    #[test]
+    fn test_delegatee_with_own_lp_voting_unaffected() {
+        let s = setup_prop_env();
+        let gov = GovernanceClient::new(&s.env, &s.gov_addr);
+        let lp = token::LpTokenClient::new(&s.env, &s.lp_addr);
+
+        let delegator = Address::generate(&s.env);
+        let delegatee = Address::generate(&s.env);
+        lp.mint(&delegator, &1_000);
+        lp.mint(&delegatee, &250);
+
+        s.env.ledger().with_mut(|l| {
+            l.sequence_number = 10;
+            l.timestamp = 10_000;
+        });
+
+        let pid = gov.propose(&delegator, &ProposalKind::UpdateFee(50));
+        gov.delegate(&delegator, &delegatee);
+        gov.vote(&delegatee, &pid, &Vote::For);
+
+        assert_eq!(gov.get_vote_info(&pid, &delegatee), VoteRecord::VotedFor);
+        assert_eq!(gov.get_proposal(&pid).votes_for, 1_250);
+        assert_eq!(
+            gov.try_vote(&delegatee, &pid, &Vote::For),
+            Err(Ok(GovernanceError::AlreadyVoted))
+        );
     }
 }

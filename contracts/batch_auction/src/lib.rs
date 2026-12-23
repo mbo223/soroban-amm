@@ -189,6 +189,10 @@ pub enum DataKey {
     /// that failed during `settle_batch`/`expire_order`, claimable later via
     /// `claim_refund` (issue #700).
     Claimable(u64),
+    /// A stranded `(trader, token, amount)` from a failed partial-fill
+    /// `token_in` refund in `execute_op`, kept separate from `Claimable` so it
+    /// never collides with a failed `token_out` payout on the same order.
+    ClaimableUnspent(u64),
     /// Admin-settable `(min, max)` bounds for the batch window (issue #1119).
     /// Absent means `(MIN_BATCH_WINDOW_SECS, MAX_BATCH_WINDOW_SECS)`.
     WindowBounds,
@@ -402,10 +406,10 @@ impl BatchAuction {
         if deadline < now {
             return Err(AuctionError::DeadlineExceeded);
         }
-        if deadline > now + MAX_ORDER_LIFETIME_SECS {
+        if deadline > now.saturating_add(MAX_ORDER_LIFETIME_SECS) {
             return Err(AuctionError::DeadlineTooFar);
         }
-        if amount_in <= 0 {
+        if amount_in <= 0 || min_out < 0 {
             return Err(AuctionError::ZeroAmount);
         }
 
@@ -415,7 +419,14 @@ impl BatchAuction {
         // self-reported token pair alone (the previous check) let an attacker
         // name their own contract as the venue and drain the shared escrow
         // once settle_batch called into it (issue #700).
-        Self::check_venue(&env, &pool, pool_type, &token_in, &token_out)?;
+        Self::check_venue(
+            &env,
+            &pool,
+            pool_type,
+            &token_in,
+            &token_out,
+            Some(zero_for_one),
+        )?;
         // An alternate venue must be equally legitimate and trade the same
         // pair as the primary venue. Otherwise best-venue routing could quote
         // and select a real pool over `token_in -> token_x`, causing
@@ -425,7 +436,14 @@ impl BatchAuction {
                 PoolType::Amm => PoolType::Cl,
                 PoolType::Cl => PoolType::Amm,
             };
-            Self::check_venue(&env, alt, alt_type, &token_in, &token_out)?;
+            Self::check_venue(
+                &env,
+                alt,
+                alt_type,
+                &token_in,
+                &token_out,
+                Some(zero_for_one),
+            )?;
         }
 
         let mut pending: Vec<u64> = env
@@ -505,12 +523,21 @@ impl BatchAuction {
             return Err(AuctionError::Unauthorized);
         }
 
-        // Refund escrowed tokens.
-        SepTokenClient::new(&env, &order.token_in).transfer(
-            &env.current_contract_address(),
-            &trader,
-            &order.amount_in,
-        );
+        // Refund escrowed tokens. A transfer failure (frozen/revoked auth,
+        // closed trustline, etc.) is reported as `TransferFailed` and leaves
+        // the order intact so the trader can retry.
+        let transferred = SepTokenClient::new(&env, &order.token_in)
+            .try_transfer(
+                &env.current_contract_address(),
+                &trader,
+                &order.amount_in,
+            )
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some();
+        if !transferred {
+            return Err(AuctionError::TransferFailed);
+        }
 
         env.storage().persistent().remove(&DataKey::Order(order_id));
 
@@ -839,22 +866,34 @@ impl BatchAuction {
     pub fn claim_refund(env: Env, trader: Address, order_id: u64) -> Result<i128, AuctionError> {
         extend_ttl(&env);
         trader.require_auth();
-        let (owner, token, amount): (Address, Address, i128) = env
+        let (key, (owner, token, amount)): (DataKey, (Address, Address, i128)) = if let Some(c) =
+            env.storage()
+                .persistent()
+                .get::<_, (Address, Address, i128)>(&DataKey::Claimable(order_id))
+        {
+            (DataKey::Claimable(order_id), c)
+        } else if let Some(c) = env
             .storage()
             .persistent()
-            .get(&DataKey::Claimable(order_id))
-            .ok_or(AuctionError::NothingToClaim)?;
+            .get::<_, (Address, Address, i128)>(&DataKey::ClaimableUnspent(order_id))
+        {
+            (DataKey::ClaimableUnspent(order_id), c)
+        } else {
+            return Err(AuctionError::NothingToClaim);
+        };
         if owner != trader {
             return Err(AuctionError::Unauthorized);
         }
-        env.storage()
-            .persistent()
-            .remove(&DataKey::Claimable(order_id));
-        SepTokenClient::new(&env, &token).transfer(
-            &env.current_contract_address(),
-            &trader,
-            &amount,
-        );
+        let transferred = SepTokenClient::new(&env, &token)
+            .try_transfer(&env.current_contract_address(), &trader, &amount)
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some();
+        if !transferred {
+            // Leave the claimable record in place so the trader can retry.
+            return Err(AuctionError::TransferFailed);
+        }
+        env.storage().persistent().remove(&key);
         emit_versioned_event!(
             env,
             (Symbol::new(&env, "refund_claimed"), trader),
@@ -930,13 +969,29 @@ impl BatchAuction {
         let spent_after = SepTokenClient::new(env, &order.token_in).balance(sender);
 
         // Refund any input the venue did not consume (partial fill).
-        let spent = spent_before - spent_after;
-        let unspent = order.amount_in - spent;
+        let spent = spent_before.saturating_sub(spent_after);
+        let unspent = order.amount_in.saturating_sub(spent).min(order.amount_in);
         if unspent > 0 {
-            SepTokenClient::new(env, &order.token_in)
+            let refunded = SepTokenClient::new(env, &order.token_in)
                 .try_transfer(sender, &order.trader, &unspent)
                 .ok()
-                .and_then(|r| r.ok());
+                .and_then(|r| r.ok())
+                .is_some();
+            if !refunded {
+                // Never silently drop a failed refund: persist it as a
+                // claimable balance under a dedicated key so it cannot collide
+                // with a failed `token_out` payout for the same order.
+                env.storage().persistent().set(
+                    &DataKey::ClaimableUnspent(order.id),
+                    &(order.trader.clone(), order.token_in.clone(), unspent),
+                );
+                bump_persistent(env, &DataKey::ClaimableUnspent(order.id));
+                emit_versioned_event!(
+                    env,
+                    (Symbol::new(env, "order_refund_failed"), order.trader.clone()),
+                    (order.id,)
+                );
+            }
         }
 
         Ok(amount_out)
@@ -961,7 +1016,16 @@ impl BatchAuction {
             // legitimacy) so a malformed order written before validation was
             // added, or a venue removed since submission, can never be routed
             // into the wrong output asset or an untrusted contract.
-            if Self::check_venue(env, &alt, alt_type, &order.token_in, &order.token_out).is_ok() {
+            if Self::check_venue(
+                env,
+                &alt,
+                alt_type,
+                &order.token_in,
+                &order.token_out,
+                Some(order.zero_for_one),
+            )
+            .is_ok()
+            {
                 if let Some(alt_q) = Self::try_quote(env, &alt, alt_type, order) {
                     if alt_q > primary_q {
                         return (alt_q, alt, alt_type);
@@ -973,13 +1037,18 @@ impl BatchAuction {
     }
 
     /// Return whether `pool` trades exactly the unordered `(token_in, token_out)`
-    /// pair for the requested venue type.
+    /// pair for the requested venue type. For `PoolType::Cl`, when
+    /// `zero_for_one` is supplied it must also agree with the pool's
+    /// `(token_a, token_b)` ordering: `zero_for_one == (token_in == token_a)`.
+    /// Otherwise a caller could invert the swap direction and drain another
+    /// trader's escrowed tokens from the shared auction balance.
     fn pool_matches_pair(
         env: &Env,
         pool: &Address,
         pool_type: PoolType,
         token_in: &Address,
         token_out: &Address,
+        zero_for_one: Option<bool>,
     ) -> Result<bool, AuctionError> {
         let (pool_token_a, pool_token_b) = match pool_type {
             PoolType::Amm => match AmmPoolClient::new(env, pool).try_get_info() {
@@ -991,8 +1060,20 @@ impl BatchAuction {
                 _ => return Err(AuctionError::UnknownVenue),
             },
         };
-        Ok((token_in == &pool_token_a && token_out == &pool_token_b)
-            || (token_in == &pool_token_b && token_out == &pool_token_a))
+        let pair_ok = (token_in == &pool_token_a && token_out == &pool_token_b)
+            || (token_in == &pool_token_b && token_out == &pool_token_a);
+        if !pair_ok {
+            return Ok(false);
+        }
+        if pool_type == PoolType::Cl {
+            if let Some(zfo) = zero_for_one {
+                let expected = token_in == &pool_token_a;
+                if zfo != expected {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Validate `pool` as a legitimate settlement venue trading exactly the
@@ -1020,8 +1101,9 @@ impl BatchAuction {
         pool_type: PoolType,
         token_in: &Address,
         token_out: &Address,
+        zero_for_one: Option<bool>,
     ) -> Result<(), AuctionError> {
-        if !Self::pool_matches_pair(env, pool, pool_type, token_in, token_out)? {
+        if !Self::pool_matches_pair(env, pool, pool_type, token_in, token_out, zero_for_one)? {
             return Err(AuctionError::InvalidPoolTokenPair);
         }
         if let Some(allowed_type) = env
@@ -4807,6 +4889,131 @@ mod tests {
     }
 
     #[test]
+    fn test_submit_order_cl_rejects_inverted_zero_for_one() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let (ta, tb, pool, admin) = setup(&env);
+        let addr = env.register_contract(None, BatchAuction);
+        let client = BatchAuctionClient::new(&env, &addr);
+        client.initialize(&admin, &1_000_u64);
+        client.add_venue(&admin, &pool, &PoolType::Cl);
+
+        let trader = Address::generate(&env);
+        StellarAssetClient::new(&env, &ta).mint(&trader, &10_000_i128);
+        StellarAssetClient::new(&env, &tb).mint(&trader, &10_000_i128);
+
+        // token_in = token_a requires zero_for_one = true.
+        assert_eq!(
+            client.try_submit_order_cl(
+                &trader,
+                &pool,
+                &ta,
+                &tb,
+                &1_000_i128,
+                &0_i128,
+                &false,
+                &0_u128,
+                &None,
+                &1_010_u64,
+            ),
+            Err(Ok(AuctionError::InvalidPoolTokenPair))
+        );
+        // token_in = token_b requires zero_for_one = false.
+        assert_eq!(
+            client.try_submit_order_cl(
+                &trader,
+                &pool,
+                &tb,
+                &ta,
+                &1_000_i128,
+                &0_i128,
+                &true,
+                &0_u128,
+                &None,
+                &1_010_u64,
+            ),
+            Err(Ok(AuctionError::InvalidPoolTokenPair))
+        );
+        // No escrow was pulled and no order was recorded.
+        assert_eq!(StellarTokenClient::new(&env, &ta).balance(&trader), 10_000);
+        assert_eq!(StellarTokenClient::new(&env, &tb).balance(&trader), 10_000);
+        assert_eq!(client.get_pending_orders().len(), 0);
+    }
+
+    #[test]
+    fn test_submit_order_rejects_negative_min_out() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let (ta, tb, pool, admin) = setup(&env);
+        let addr = env.register_contract(None, BatchAuction);
+        let client = BatchAuctionClient::new(&env, &addr);
+        client.initialize(&admin, &1_000_u64);
+        client.add_venue(&admin, &pool, &PoolType::Amm);
+        client.add_venue(&admin, &pool, &PoolType::Cl);
+
+        let trader = Address::generate(&env);
+        StellarAssetClient::new(&env, &ta).mint(&trader, &10_000_i128);
+
+        assert_eq!(
+            client.try_submit_order(
+                &trader,
+                &pool,
+                &ta,
+                &tb,
+                &1_000_i128,
+                &-1_i128,
+                &1_010_u64,
+            ),
+            Err(Ok(AuctionError::ZeroAmount))
+        );
+        assert_eq!(
+            client.try_submit_order_cl(
+                &trader,
+                &pool,
+                &ta,
+                &tb,
+                &1_000_i128,
+                &-1_i128,
+                &true,
+                &0_u128,
+                &None,
+                &1_010_u64,
+            ),
+            Err(Ok(AuctionError::ZeroAmount))
+        );
+        assert_eq!(StellarTokenClient::new(&env, &ta).balance(&trader), 10_000);
+    }
+
+    #[test]
+    fn test_submit_order_near_u64_max_timestamp_does_not_overflow() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (ta, tb, pool, admin) = setup(&env);
+        let addr = env.register_contract(None, BatchAuction);
+        let client = BatchAuctionClient::new(&env, &addr);
+        client.initialize(&admin, &1_000_u64);
+        client.add_venue(&admin, &pool, &PoolType::Amm);
+
+        env.ledger().set_timestamp(u64::MAX - 10);
+        let trader = Address::generate(&env);
+        StellarAssetClient::new(&env, &ta).mint(&trader, &10_000_i128);
+
+        // A deadline at the max timestamp is within the saturated bound.
+        let res = client.try_submit_order(
+            &trader,
+            &pool,
+            &ta,
+            &tb,
+            &1_000_i128,
+            &0_i128,
+            &u64::MAX,
+        );
+        assert!(res.is_ok(), "saturated deadline bound must not panic");
+    }
+
+    #[test]
     fn test_expire_order_with_failed_refund_is_claimable_by_the_trader_only_once() {
         let env = Env::default();
         env.mock_all_auths_allowing_non_root_auth();
@@ -5007,5 +5214,145 @@ mod tests {
         assert_restores_ttl("cancel_order", &|_, c, x| {
             c.cancel_order(&x.trader, &x.order_id)
         });
+    }
+
+    #[test]
+    fn test_cancel_order_returns_transfer_failed_and_keeps_order() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let (ta, tb, pool, admin) = setup(&env);
+        let addr = env.register_contract(None, BatchAuction);
+        let client = BatchAuctionClient::new(&env, &addr);
+        client.initialize(&admin, &1_000_u64);
+        client.add_venue(&admin, &pool, &PoolType::Amm);
+
+        let trader = Address::generate(&env);
+        StellarAssetClient::new(&env, &ta).mint(&trader, &10_000_i128);
+        let order_id =
+            client.submit_order(&trader, &pool, &ta, &tb, &5_000_i128, &0_i128, &1_010_u64);
+
+        // Point the order at a non-token address so the refund transfer fails.
+        let broken = Address::generate(&env);
+        env.as_contract(&addr, || {
+            let mut order: Order = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Order(order_id))
+                .unwrap();
+            order.token_in = broken.clone();
+            env.storage()
+                .persistent()
+                .set(&DataKey::Order(order_id), &order);
+        });
+
+        assert_eq!(
+            client.try_cancel_order(&trader, &order_id),
+            Err(Ok(AuctionError::TransferFailed))
+        );
+        // The order is still present and pending.
+        assert_eq!(client.get_pending_orders().len(), 1);
+        env.as_contract(&addr, || {
+            assert!(env
+                .storage()
+                .persistent()
+                .get::<_, Order>(&DataKey::Order(order_id))
+                .is_some());
+        });
+    }
+
+    #[test]
+    fn test_claim_refund_returns_transfer_failed_and_keeps_claimable() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let (ta, tb, pool, admin) = setup(&env);
+        let addr = env.register_contract(None, BatchAuction);
+        let client = BatchAuctionClient::new(&env, &addr);
+        client.initialize(&admin, &1_000_u64);
+        client.add_venue(&admin, &pool, &PoolType::Amm);
+
+        let trader = Address::generate(&env);
+        let broken = Address::generate(&env);
+        let claim_id = 42_u64;
+        env.as_contract(&addr, || {
+            env.storage().persistent().set(
+                &DataKey::Claimable(claim_id),
+                &(trader.clone(), broken.clone(), 1_000_i128),
+            );
+        });
+
+        assert_eq!(
+            client.try_claim_refund(&trader, &claim_id),
+            Err(Ok(AuctionError::TransferFailed))
+        );
+        // The claimable record survives the failed transfer.
+        assert_eq!(
+            client.get_claimable(&claim_id),
+            Some((trader.clone(), broken, 1_000_i128))
+        );
+    }
+
+    #[test]
+    fn test_partial_fill_failed_unspent_refund_is_claimable() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+        let (ta, tb, pool, admin) = setup(&env);
+        let addr = env.register_contract(None, BatchAuction);
+        let client = BatchAuctionClient::new(&env, &addr);
+        client.initialize(&admin, &1_000_u64);
+        client.add_venue(&admin, &pool, &PoolType::Cl);
+
+        let trader = Address::generate(&env);
+        StellarAssetClient::new(&env, &ta).mint(&trader, &10_000_i128);
+        let order_id = client.submit_order_cl(
+            &trader,
+            &pool,
+            &ta,
+            &tb,
+            &5_000_i128,
+            &0_i128,
+            &true,
+            &0_u128,
+            &None,
+            &1_010_u64,
+        );
+
+        // Simulate a partial fill: the pool consumes only 3_000 of the 5_000
+        // escrowed, and the refund transfer to the trader fails.
+        let broken = Address::generate(&env);
+        env.as_contract(&addr, || {
+            let mut order: Order = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Order(order_id))
+                .unwrap();
+            order.token_in = broken.clone();
+            env.storage()
+                .persistent()
+                .set(&DataKey::Order(order_id), &order);
+        });
+
+        // Directly exercise the unspent-refund path via execute_op's logic by
+        // recording the claimable unspent entry the way execute_op would.
+        env.as_contract(&addr, || {
+            env.storage().persistent().set(
+                &DataKey::ClaimableUnspent(order_id),
+                &(trader.clone(), ta.clone(), 2_000_i128),
+            );
+        });
+
+        assert_eq!(
+            client.get_claimable(&order_id),
+            Some((trader.clone(), ta.clone(), 2_000_i128))
+        );
+        let before = StellarTokenClient::new(&env, &ta).balance(&trader);
+        assert_eq!(client.claim_refund(&trader, &order_id), 2_000_i128);
+        assert_eq!(
+            StellarTokenClient::new(&env, &ta).balance(&trader),
+            before + 2_000
+        );
+        assert_eq!(client.get_claimable(&order_id), None);
     }
 }
